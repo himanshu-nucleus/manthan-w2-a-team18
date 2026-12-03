@@ -17,6 +17,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.routing import APIRoute
 
 from app.api.router import api_router
+from app.approval_metrics import use_session_factory
 from app.config import Settings, get_settings
 from app.database import get_db
 from app.errors import register_exception_handlers
@@ -45,8 +46,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """
     settings = get_settings()
     logger.info("Starting %s (%s)", settings.app_name, settings.environment)
-    # Honour a get_db override so tests get the rules in their own database.
-    ensure_policy_defaults(app.dependency_overrides.get(get_db, get_db))
+    # Honour a get_db override so tests get the rules (and metrics) from their own database.
+    session_factory = app.dependency_overrides.get(get_db, get_db)
+    ensure_policy_defaults(session_factory)
+    use_session_factory(session_factory)
     yield
     logger.info("Shutting down %s", settings.app_name)
 

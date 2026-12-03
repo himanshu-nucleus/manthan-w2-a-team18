@@ -7,6 +7,9 @@ metrics that are enough to build the SRE dashboard and one alert:
 * ``http_request_duration_seconds``  - histogram by method and path template
 * ``http_requests_in_progress``      - gauge of concurrent requests
 
+Approval-queue metrics (queue size, approval age) come from ``app.approval_metrics``
+and are served by the same endpoint.
+
 Labelling uses the **route template** (``/api/v1/items/{item_id}``) rather than
 the raw path, so high-cardinality ids do not explode the metric series.
 """

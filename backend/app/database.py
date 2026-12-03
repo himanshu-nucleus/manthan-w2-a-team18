@@ -23,11 +23,24 @@ class Base(DeclarativeBase):
 
 # pool_pre_ping avoids handing out connections the database has already dropped,
 # which happens routinely when the DB container restarts during a drill.
+# A short connect timeout makes a stopped database fail fast (503 on /health/ready, metrics
+# marked down) instead of hanging requests and Prometheus scrapes.
+DB_CONNECT_TIMEOUT_SECONDS = 3
+
+
+def connect_args_for(database_url: str) -> dict[str, int]:
+    """Driver connect options: a connect timeout for PostgreSQL; nothing for SQLite."""
+    if database_url.startswith("postgresql"):
+        return {"connect_timeout": DB_CONNECT_TIMEOUT_SECONDS}
+    return {}
+
+
 engine = create_engine(
     settings.database_url,
     echo=settings.database_echo,
     pool_pre_ping=True,
     future=True,
+    connect_args=connect_args_for(settings.database_url),
 )
 
 SessionLocal = sessionmaker(
