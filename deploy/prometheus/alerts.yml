@@ -1,6 +1,8 @@
-# Starter alerts on the metrics the API already exposes.
-# The "oldest pending approval" alert is added once the API exports
-# oldest_pending_approval_age_seconds (owner: Backend-2 / SRE).
+# Alerts on the API's own metrics (GET /metrics, scraped every 15 s).
+# Group expenseflow-api: availability, latency, errors.
+# Group expenseflow-approvals: queue size and approval age (app/approval_metrics.py).
+# Thresholds validated by the team on 2026-12-03 - approval age is demo-friendly
+# (30 min warning, 2 h critical) so it can be shown live; raise it for real use.
 
 groups:
   - name: expenseflow-api
@@ -36,3 +38,48 @@ groups:
         annotations:
           summary: API 5xx rate above 5%
           description: More than 5% of API requests returned 5xx over 5 minutes.
+
+  - name: expenseflow-approvals
+    rules:
+      - alert: OldestPendingApprovalWarning
+        expr: max by (approver_role) (expenseflow_oldest_pending_approval_age_seconds) > 1800
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A {{ $labels.approver_role }} approval has waited over 30 minutes"
+          description: >
+            The oldest claim waiting on a {{ $labels.approver_role }} has waited
+            {{ $value | humanizeDuration }} since it became their turn (threshold 30 min).
+
+      - alert: OldestPendingApprovalCritical
+        expr: max by (approver_role) (expenseflow_oldest_pending_approval_age_seconds) > 7200
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "A {{ $labels.approver_role }} approval has waited over 2 hours"
+          description: >
+            The oldest claim waiting on a {{ $labels.approver_role }} has waited
+            {{ $value | humanizeDuration }} (threshold 2 h). Check the approver is
+            available or set up a delegation (runbook 6.6).
+
+      - alert: ApprovalQueueBacklog
+        expr: sum(expenseflow_pending_approvals) > 25
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Approval queue above 25 steps for 15 minutes
+          description: "{{ $value }} approval steps are waiting across all approver roles."
+
+      - alert: ApprovalMetricsDown
+        expr: expenseflow_approval_metrics_up == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Approval-queue metrics cannot be read
+          description: >
+            The API is up but could not query the database for the approval queue for
+            2 minutes; queue size and approval age are not being reported.
