@@ -5,7 +5,8 @@ For the people on call during the SRE drill, and for judges. Every command runs 
 are given. In PowerShell 5.1, `curl` means `Invoke-WebRequest`, so this runbook uses `curl.exe`.
 
 Sources: `docker-compose.yml`, `backend/Dockerfile`, `backend/scripts/start.py`,
-`deploy/prometheus/`, `deploy/grafana/`, `backend/app/observability.py`, `backend/app/health.py`,
+`deploy/prometheus/`, `deploy/grafana/`, `backend/app/observability.py`,
+`backend/app/approval_metrics.py`, `backend/app/health.py`,
 `frontend/nginx.conf`, `frontend/Dockerfile`, `.github/workflows/ci.yml`, `CLAUDE.md`.
 
 ## 1. Service overview
@@ -18,7 +19,7 @@ Start order is enforced by health checks: `db` -> `api` -> `web` / `prometheus` 
 | `api` | `manthan-api` | 8000 | FastAPI: `/api/v1/*`, `/docs`, `/health`, `/health/ready`, `/metrics`. On start: wait for db, `alembic upgrade head`, load seed, run uvicorn | `curl --fail http://localhost:8000/health/ready` every 10s (start period 30s) |
 | `web` | `manthan-web` | 8080 | nginx serving the built SPA; proxies `/api/` to `api:8000`; SPA fallback | `wget --spider http://127.0.0.1/` every 10s |
 | `prometheus` | `manthan-prometheus` | 9090 | Scrapes `api:8000/metrics` every 15s (job `expenseflow-api`); loads `alerts.yml` | http://localhost:9090/targets |
-| `grafana` | `manthan-grafana` | 3000 | Dashboards; Prometheus datasource provisioned (uid `prometheus`) | http://localhost:3000 (admin/admin unless `GRAFANA_ADMIN_*` set) |
+| `grafana` | `manthan-grafana` | 3000 | Prometheus datasource (uid `prometheus`) and the **ExpenseFlow SRE** dashboard, both provisioned | http://localhost:3000 (admin/admin unless `GRAFANA_ADMIN_*` set) |
 
 Volumes: `db_data` (database), `receipts` (uploaded receipt files at `/app/uploads`).
 The api container runs the built image: no source mount, no `--reload`. A backend code change
@@ -94,7 +95,8 @@ nginx proxies only `/api/`; `/health*` and `/metrics` are reached on port 8000 d
 To test the web -> api path: `curl.exe -s -o NUL -w "%{http_code}\n" http://localhost:8080/api/v1/auth/me`
 (Git Bash: `-o /dev/null`). **401** = proxy and api fine (no token sent); **502/504** = api not reachable.
 
-Metrics the API exports today (`backend/app/observability.py`). Labels use the route template
+Metrics the API exports on `/metrics` (`backend/app/observability.py`,
+`backend/app/approval_metrics.py`). HTTP labels use the route template
 (`/api/v1/claims/{claim_id}`), not raw ids.
 
 | Metric | Type | Labels | Use |
@@ -102,10 +104,18 @@ Metrics the API exports today (`backend/app/observability.py`). Labels use the r
 | `http_requests_total` | counter | `method`, `path`, `status` | traffic, 5xx rate |
 | `http_request_duration_seconds` | histogram (buckets 5 ms ... 5 s) | `method`, `path` | p95 latency per route (server-side page/API latency) |
 | `http_requests_in_progress` | gauge | `method` | concurrency |
+| `expenseflow_pending_approvals` | gauge | `approver_role` | **queue size**: approval steps waiting on an approver now |
+| `expenseflow_oldest_pending_approval_age_seconds` | gauge | `approver_role` | **approval age**: how long the oldest waiting step has waited since it became that approver's turn (previous step's approval, or the submit); 0 when empty |
+| `expenseflow_approval_metrics_up` | gauge | - | 1 when the queue metrics were read from the DB, 0 when the DB could not be queried (the two above are then omitted) |
+
+The approval metrics are read from the database at each scrape (every 15 s) and use the same
+rule as the approvals queue screen: a PENDING step of the claim's current round on a claim in
+`PENDING_APPROVAL`. Every approver role (`line_manager`, `finance_auditor`, `finance_head`) is
+always exported, so a series exists even at 0.
 
 ```sh
-curl.exe -s http://localhost:8000/metrics | Select-String http_request    # PowerShell
-curl -s http://localhost:8000/metrics | grep http_request                  # Git Bash
+curl.exe -s http://localhost:8000/metrics | Select-String "http_request|expenseflow_"   # PowerShell
+curl -s http://localhost:8000/metrics | grep -E "http_request|expenseflow_"              # Git Bash
 ```
 
 Useful PromQL (paste in http://localhost:9090/graph or a Grafana panel):
@@ -117,28 +127,49 @@ histogram_quantile(0.95, sum by (le, path) (rate(http_request_duration_seconds_b
 sum(rate(http_requests_total{job="expenseflow-api",status=~"5.."}[5m])) / clamp_min(sum(rate(http_requests_total{job="expenseflow-api"}[5m])), 1e-9)
 # approvals queue endpoint p95
 histogram_quantile(0.95, sum by (le) (rate(http_request_duration_seconds_bucket{path="/api/v1/approvals/pending"}[5m])))
+# queue size, all roles / by role
+sum(expenseflow_pending_approvals)
+expenseflow_pending_approvals
+# oldest pending approval, in minutes, by role
+expenseflow_oldest_pending_approval_age_seconds / 60
 ```
 
-### Gaps against the SRE expectations (say so in the drill)
+### Dashboard: Grafana "ExpenseFlow SRE"
 
-- **No queue-size or approval-age metric.** There is no pending-approvals gauge and no
-  `oldest_pending_approval_age_seconds` in the code. `deploy/prometheus/alerts.yml` says that alert
-  "is added once the API exports oldest_pending_approval_age_seconds (owner: Backend-2 / SRE)".
-  Until then, use the SQL in playbook 6.6.
-- **No Grafana dashboard is provisioned.** `deploy/grafana/provisioning/` holds only the
-  Prometheus datasource. Build panels from the PromQL above, or add a dashboard JSON plus a
-  `dashboards/` provider.
-- **Page latency** is measured server-side only (API latency per route); no browser timing metric.
-- **No Alertmanager** in compose: alerts are visible at http://localhost:9090/alerts only.
+http://localhost:3000/d/expenseflow-sre (folder *ExpenseFlow*; admin/admin). Provisioned from
+`deploy/grafana/provisioning/dashboards/` at Grafana startup, read-only in the UI; refreshes
+every 15 s. Change the JSON in the repo, then `docker compose restart grafana`.
 
-## 5. Alerts (`deploy/prometheus/alerts.yml`, group `expenseflow-api`)
+| Row | Panels |
+|---|---|
+| Approvals queue | Pending approvals (all roles), Oldest pending approval (orange at 30 min, red at 2 h), API up, Queue metrics readable, Queue size by role, Oldest pending age by role |
+| Page and API latency (server-side) | API latency p50 / p95 / p99; Page data latency p95 for each screen's endpoint (claims, claim detail, approvals queue, dashboard summary, payouts, policy rules, users, audit logs) |
+| Traffic and errors | Requests per second by status; 5xx error ratio |
+
+### Still not covered (say so in the drill)
+
+- **Page latency** is measured server-side only (time to serve each screen's data); there is
+  no browser page-load timing.
+- **No Alertmanager** in compose: alerts are visible at http://localhost:9090/alerts (and as
+  thresholds on the dashboard), not sent anywhere.
+
+## 5. Alerts (`deploy/prometheus/alerts.yml`, groups `expenseflow-api` and `expenseflow-approvals`)
 
 | Alert | Expression (summary) | For | Severity |
 |---|---|---|---|
 | `ApiDown` | `up{job="expenseflow-api"} == 0` | 1m | critical |
 | `ApiHighLatencyP95` | p95 of `http_request_duration_seconds` over 5m > 0.5 s | 5m | warning |
 | `ApiHighErrorRate` | 5xx / all requests over 5m > 5% | 5m | warning |
-| *(oldest pending approval)* | **not present** - see gaps above | - | - |
+| `OldestPendingApprovalWarning` | `max by (approver_role) (expenseflow_oldest_pending_approval_age_seconds) > 1800` (30 min) | 5m | warning |
+| `OldestPendingApprovalCritical` | same, `> 7200` (2 h) | 5m | critical |
+| `ApprovalQueueBacklog` | `sum(expenseflow_pending_approvals) > 25` | 15m | warning |
+| `ApprovalMetricsDown` | `expenseflow_approval_metrics_up == 0` (API up, DB not readable) | 2m | warning |
+
+Thresholds validated by the team on 2026-12-03. The approval-age thresholds are deliberately
+**demo-friendly** (30 min / 2 h) so the alert can be shown live; for real use raise them
+(e.g. 24 h / 72 h - "managers take days" in the brief). To show it firing: submit a claim
+that needs approval and leave it - the warning goes *pending* after 30 min and *firing* 5 min
+later at http://localhost:9090/alerts.
 
 After editing `alerts.yml` or `prometheus.yml`: `docker compose restart prometheus`.
 
@@ -198,18 +229,18 @@ Each one: **Symptoms -> Check -> Fix -> Verify.**
 
 ### 6.4 /health/ready slow with the DB down
 
-- **Symptoms:** with `db` stopped, `/health/ready` takes more than 15s instead of returning 503
-  (known issue in `CLAUDE.md`). The engine in `backend/app/database.py` sets `pool_pre_ping=True`
-  but no connect timeout. The compose healthcheck (timeout 5s) then marks the api `unhealthy`.
+- **Symptoms:** with `db` stopped, `/health/ready` should answer **503 within about 3 s**. The
+  engine in `backend/app/database.py` sets `connect_timeout=3` for PostgreSQL (2026-12-03 fix;
+  before that it hung for more than 15 s). The approval metrics report
+  `expenseflow_approval_metrics_up 0` instead of stalling the scrape.
 - **Check:**
   ```sh
   curl.exe -s -w "\n%{http_code} %{time_total}s\n" http://localhost:8000/health/ready
   docker compose ps
   ```
-- **Fix (now):** `docker compose start db`; wait for `healthy` in `docker compose ps`.
-  **Fix (code, owner: backend):** add a connect timeout to `create_engine`, e.g.
-  `connect_args={"connect_timeout": 3}` (psycopg), plus a test.
-- **Verify:** DB up -> 200 quickly; DB stopped -> 503 within a few seconds.
+  Still slow -> the api runs an image from before the fix: `docker compose up -d --build api`.
+- **Fix:** `docker compose start db`; wait for `healthy` in `docker compose ps`.
+- **Verify:** DB up -> 200 quickly; `expenseflow_approval_metrics_up` back to 1.
 
 ### 6.5 Login always returns 401 (username vs email, D3)
 
@@ -234,21 +265,23 @@ Each one: **Symptoms -> Check -> Fix -> Verify.**
 
 ### 6.6 Approvals queue growing / oldest pending approval
 
-- **Symptoms:** claims stuck in `PENDING_APPROVAL`. No alert fires for this today (see gaps).
-- **Check:**
+- **Symptoms:** `OldestPendingApprovalWarning` / `Critical` or `ApprovalQueueBacklog` firing;
+  claims stuck in `PENDING_APPROVAL`; the dashboard's *Oldest pending approval* tile is
+  orange or red.
+- **Check:** which role is behind - *Queue size by role* and *Oldest pending age by role* on the
+  dashboard, or `expenseflow_oldest_pending_approval_age_seconds` in Prometheus. Then who:
   ```sh
-  # queue size and oldest pending step per approver role
-  docker compose exec db psql -U manthan -d manthan -c "select approver_role, count(*), min(created_at) as oldest, now() - min(created_at) as age from approval_steps where status = 'PENDING' group by approver_role;"
-  # who the pending steps are assigned to
-  docker compose exec db psql -U manthan -d manthan -c "select s.assigned_approver_id, u.username, count(*) from approval_steps s left join users u on u.id = s.assigned_approver_id where s.status = 'PENDING' group by 1, 2 order by 3 desc;"
+  # who the pending steps are assigned to (NULL = open to everyone with that role)
+  docker compose exec db psql -U manthan -d manthan -c "select s.approver_role, s.assigned_approver_id, u.username, count(*) from approval_steps s join claims c on c.id = s.claim_id and s.round = c.submission_round left join users u on u.id = s.assigned_approver_id where s.status = 'PENDING' and c.status = 'PENDING_APPROVAL' group by 1, 2, 3 order by 4 desc;"
   # active delegations today
   docker compose exec db psql -U manthan -d manthan -c "select delegator_id, delegate_id, from_date, to_date from delegations where active and current_date between from_date and to_date;"
   ```
-  `created_at` is when the step row was created, which can be before it became PENDING, so the
-  age is an upper bound. Also check `/api/v1/approvals/pending` p95 in Prometheus.
+  Also check `/api/v1/approvals/pending` p95 on the dashboard (slow queue screen = approvers
+  give up).
 - **Fix:** approver away with no delegation -> they set one on `/delegations` ("Out of office").
   Approver available -> ask them to clear the queue (select + bulk approve on `/approvals`).
-- **Verify:** the count falls and the oldest age drops on re-running the first query.
+- **Verify:** the age falls back below 30 min (the alert resolves after the next evaluation) and
+  the queue size drops on the dashboard.
 
 ### 6.7 Receipt upload returns 413
 

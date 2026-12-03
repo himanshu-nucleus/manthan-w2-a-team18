@@ -168,8 +168,8 @@ a package without adding its pin there (team decision).
 
 `GET /health` -> 200 (liveness, no DB). `GET /health/ready` -> 200 with the DB up, 503 without.
 
-**Known issue:** with the DB stopped, `/health/ready` hangs for more than 15s instead of
-returning 503 quickly (no DB connect timeout). Fix before the SRE drill.
+**DB connect timeout (fixed 2026-12-03):** the engine sets `connect_timeout=3` for PostgreSQL,
+so with the DB stopped `/health/ready` returns 503 within about 3 s instead of hanging.
 
 **Host port is 5433, not 5432.** Some laptops run their own PostgreSQL 15 service on 5432.
 The container still reports healthy and `docker exec ... psql` still works, because that
